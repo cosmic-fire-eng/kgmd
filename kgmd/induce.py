@@ -105,18 +105,33 @@ def run_induction(conn, config: dict, corpus_dir: Path | None = None) -> dict:
         timestamp=now,
     )
 
-    response = litellm.completion(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": "Generate the schema now."},
-        ],
-        temperature=0.0,
-        max_tokens=4096,
-    )
-
-    content = response.choices[0].message.content
-    content = _strip_code_fences(content)
+    # Induction can run without LLM credentials — gracefully degrade to
+    # "no schema induced" rather than hard-crashing. resolve._verify_cluster
+    # already uses the same try/except + log-and-continue pattern. This keeps
+    # the kgmd build pipeline usable even when OPENAI_BASE_URL / OPENAI_API_KEY
+    # aren't set (e.g., unattended cron runs). Schema induction is best-effort.
+    try:
+        response = litellm.completion(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "Generate the schema now."},
+            ],
+            temperature=0.0,
+            max_tokens=4096,
+        )
+        content = response.choices[0].message.content
+        content = _strip_code_fences(content)
+    except Exception as e:
+        import sys
+        print(f"[induce] LLM call failed: {type(e).__name__}: {str(e)[:200]}",
+              file=sys.stderr)
+        print(f"[induce] Falling back to empty schema. Re-run with "
+              f"OPENAI_BASE_URL + OPENAI_API_KEY set to retry.", file=sys.stderr)
+        # Write an empty-but-valid run row, return a no-op result that
+        # matches the canonical return shape so CLI code doesn't KeyError.
+        return {"entity_type_count": 0, "relation_type_count": 0,
+                "fallback_reason": f"llm_error:{type(e).__name__}"}
 
     # Parse the YAML
     schema = yaml.safe_load(content)
@@ -157,18 +172,26 @@ def run_induction(conn, config: dict, corpus_dir: Path | None = None) -> dict:
             f"Missing predicates: {missing_preds}. "
             "Please include them."
         )
-        response2 = litellm.completion(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "Generate the schema now."},
-                {"role": "assistant", "content": content},
-                {"role": "user", "content": correction},
-            ],
-            temperature=0.0,
-            max_tokens=4096,
-        )
-        content2 = _strip_code_fences(response2.choices[0].message.content)
+        # Same graceful-degradation pattern on the re-prompt
+        try:
+            response2 = litellm.completion(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": "Generate the schema now."},
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": correction},
+                ],
+                temperature=0.0,
+                max_tokens=4096,
+            )
+            content2 = _strip_code_fences(response2.choices[0].message.content)
+        except Exception as e:
+            import sys
+            print(f"[induce] re-prompt LLM call failed: {type(e).__name__}: "
+                  f"{str(e)[:200]}; keeping first-pass schema",
+                  file=sys.stderr)
+            content2 = content  # fall back to first-pass content
         try:
             schema = yaml.safe_load(content2)
             entity_types = schema.get("entity_types", {})
